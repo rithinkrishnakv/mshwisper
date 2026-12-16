@@ -371,7 +371,7 @@ impl App {
             for peer in p.values() {
                 v.push((peer.nickname.clone(), self.state.is_connected(&peer.id).await));
             }
-            v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            v.sort_by_key(|a| a.0.to_lowercase());
             v
         };
         let transfers       = self.state.transfers().await;

@@ -663,7 +663,7 @@ fn op_line(nick: &str, connected: bool, is_self: bool, inner_w: usize) -> Line<'
 
 /// Connected share of seen peers; None when nobody has been seen yet.
 pub fn mesh_quality(connected: usize, seen: usize) -> Option<u8> {
-    if seen == 0 { None } else { Some((connected * 100 / seen) as u8) }
+    (connected * 100).checked_div(seen).map(|q| q as u8)
 }
 
 fn center_rect(w: u16, h: u16, area: Rect) -> Rect {
