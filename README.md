@@ -73,6 +73,8 @@ mshwisper is a terminal mesh chat tool that works entirely on your **local netwo
 | RAM-only, zero disk writes | ✅ Live |
 | Secure wipe on `/quit` and `Ctrl+X` | ✅ Live |
 | Cross-platform: Linux, Windows, Android Termux | ✅ Live |
+| Neon TUI (v0.3): header status, mesh quality/latency/uptime, inline transfer cards | ✅ Live |
+| Bluetooth mesh transport | 🚧 Planned — header shows BT 0 peers until it ships |
 
 > **Note on `/cmd`:** It broadcasts the text of a command to all peers so the team sees it in the Commands column. It does **not** execute shell commands on remote machines. That would be a backdoor, not a feature.
 
@@ -237,7 +239,7 @@ Open channels (`/join`) are free for anyone on the mesh. Private groups (`/group
 
 ```
 TUI thread (ratatui / crossterm)
-  redraw-on-change (idle ≈ 0 CPU) · non-blocking mpsc drain · mouse regions per frame
+  redraw-on-change + 1 fps clock tick · non-blocking mpsc drain · mouse regions per frame
          │
          │  UiCommand / NetEvent  (bounded mpsc channels)
          │
@@ -263,7 +265,7 @@ Wire frame:
 ```mermaid
 flowchart TB
     subgraph TUI["TUI thread (ratatui / crossterm)"]
-        R["redraw-on-change, idle ~0 CPU<br/>non-blocking mpsc drain<br/>mouse regions per frame"]
+        R["redraw-on-change + 1 fps clock tick<br/>non-blocking mpsc drain<br/>mouse regions per frame"]
     end
 
     R <--> CH["UiCommand / NetEvent<br/>(bounded mpsc channels)"]

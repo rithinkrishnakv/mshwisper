@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0 — neon TUI release
+
+Terminal take on the concept art: cyan/violet on near-black, tower-logo
+header (WiFi Mesh / BT Mesh / Encrypted / live clock), channels with
+message counts, operators with transport icons, mesh stats panel,
+commands panel with descriptions, transfers panel, inline file-transfer
+cards in the feed, `/cmd broadcast` styling, delivery ticks, keybinding
+footer. Responsive: panels drop on narrow terminals.
+
+Honest data only:
+- **BT Mesh reads 0 peers / planned** — Bluetooth transport is not
+  implemented yet; nothing is faked.
+- **Latency (avg) is measured** ping/pong RTT (smoothed), or `—` until
+  a peer answers. Old peers never pong, so they show `—`.
+- **Mesh Quality** = connected share of seen peers; `—` when searching.
+- Transfer speed/ETA are measured from offer time and bytes moved.
+- Clock/uptime tick at 1 fps; otherwise redraw-on-change as in 0.2.
+
+All 0.2 no-drop fixes kept. Verified: unit tests, two-node loopback
+chat with ✓✓, `/cmd`, 28.6 MB file byte-identical, narrow-terminal
+renders (80x24, 56x18).
+
 ## 0.2.0 — no-drop release
 
 ### Fixed (the drops)

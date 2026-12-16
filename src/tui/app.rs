@@ -43,6 +43,7 @@ pub struct App {
 
     /// Last frame's clickable regions — updated each draw
     click_regions:        Vec<ClickRegion>,
+    pub started_at:       std::time::Instant,
 }
 
 impl App {
@@ -53,7 +54,7 @@ impl App {
             history: Vec::new(), history_idx: None, input_draft: String::new(),
             scroll_offset: 0, status_msg: None, status_error: false, status_since: None,
             file_offer: None, show_help: false, show_join_requests: false,
-            click_regions: Vec::new(),
+            click_regions: Vec::new(), started_at: std::time::Instant::now(),
         }
     }
 
@@ -152,8 +153,14 @@ impl App {
         // we block on input with a short poll so net events still land
         // promptly, and only build a snapshot when we're going to draw.
         let mut dirty = true;
+        let mut last_tick = std::time::Instant::now();
         loop {
             if self.expire_status() { dirty = true; }
+            // 1 fps tick for the header clock / uptime / transfer ETA.
+            if last_tick.elapsed() >= Duration::from_secs(1) {
+                last_tick = std::time::Instant::now();
+                dirty = true;
+            }
             if dirty {
                 let snap = self.build_snapshot().await;
                 let regions = {
@@ -354,6 +361,7 @@ impl App {
     async fn build_snapshot(&self) -> RenderSnapshot {
         let channel_names   = self.state.channel_names().await;
         let channel_unreads = self.state.channel_unreads().await;
+        let channel_counts  = self.state.channel_counts().await;
         let channel_kinds   = self.state.channel_kinds().await;
         let active_idx      = self.state.active_channel_index().await;
         let messages        = self.state.active_messages_tail(300).await;
@@ -371,8 +379,11 @@ impl App {
         let self_nick       = self.state.nickname().to_string();
         let self_id         = self.state.self_id().to_string();
         let pending_reqs    = self.state.pending_requests().await;
-        RenderSnapshot { channel_names, channel_unreads, channel_kinds, active_idx,
-                         messages, peers, transfers, is_gateway, self_nick, self_id, pending_reqs }
+        let avg_latency_ms  = self.state.avg_latency_ms().await;
+        let uptime_secs     = self.started_at.elapsed().as_secs();
+        RenderSnapshot { channel_names, channel_unreads, channel_counts, channel_kinds, active_idx,
+                         messages, peers, transfers, is_gateway, self_nick, self_id, pending_reqs,
+                         avg_latency_ms, uptime_secs }
     }
 
     async fn graceful_shutdown(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {

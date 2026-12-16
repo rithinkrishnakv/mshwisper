@@ -139,11 +139,21 @@ pub struct FileTransfer {
     pub direction:   TransferDirection,
     pub peer_nick:   String,
     pub status:      TransferStatus,
+    /// When the offer was created — drives the real speed/ETA readout.
+    pub started_at:  DateTime<Utc>,
 }
 impl FileTransfer {
     pub fn progress_pct(&self) -> u8 {
         if self.size == 0 { return 100; }
         ((self.transferred as f64 / self.size as f64) * 100.0).min(100.0) as u8
+    }
+    /// Measured average speed since the offer, bytes/sec. None until
+    /// enough data/time has passed for the number to mean anything.
+    pub fn speed_bps(&self, now: DateTime<Utc>) -> Option<f64> {
+        speed_bps(self.transferred, (now - self.started_at).num_milliseconds())
+    }
+    pub fn eta_secs(&self, now: DateTime<Utc>) -> Option<u64> {
+        eta_secs(self.size, self.transferred, self.speed_bps(now)?)
     }
 }
 
@@ -156,6 +166,15 @@ pub enum TransferStatus {
     Active,
     Complete,
     Failed(String),
+}
+
+pub fn speed_bps(transferred: u64, elapsed_ms: i64) -> Option<f64> {
+    if transferred == 0 || elapsed_ms < 250 { return None; }
+    Some(transferred as f64 / (elapsed_ms as f64 / 1000.0))
+}
+pub fn eta_secs(size: u64, transferred: u64, speed_bps: f64) -> Option<u64> {
+    if speed_bps <= 0.0 || transferred >= size { return None; }
+    Some(((size - transferred) as f64 / speed_bps).ceil() as u64)
 }
 
 // ── Group management wire messages ────────────────────────────────────────────
@@ -176,7 +195,11 @@ pub enum WirePacket {
     KeyExchange    { node_id: NodeId, public_key: Vec<u8>, #[serde(default)] nickname: String },
     KeyExchangeAck { node_id: NodeId, public_key: Vec<u8>, #[serde(default)] nickname: String },
     Encrypted      { from_id: NodeId, nonce: Vec<u8>, ciphertext: Vec<u8> },
-    Ping           { node_id: NodeId },
+    /// Keepalive + latency probe. `ts_ms` is the sender's clock in ms;
+    /// the peer echoes it in Pong so the sender measures real RTT.
+    /// Old peers ignore the extra field and never Pong (latency = —).
+    Ping           { node_id: NodeId, #[serde(default)] ts_ms: u64 },
+    Pong           { node_id: NodeId, #[serde(default)] ts_ms: u64 },
     Goodbye        { node_id: NodeId },
 }
 
@@ -208,3 +231,16 @@ fn subnet_from_addr(addr: &SocketAddr) -> String {
 }
 
 pub fn new_id() -> String { uuid::Uuid::new_v4().to_string() }
+
+#[cfg(test)]
+mod tests {
+    use super::{eta_secs, speed_bps};
+    #[test]
+    fn speed_and_eta_need_real_data() {
+        assert_eq!(speed_bps(0, 5000), None);
+        assert_eq!(speed_bps(1000, 100), None);
+        assert_eq!(speed_bps(2000, 1000), Some(2000.0));
+        assert_eq!(eta_secs(6000, 2000, 2000.0), Some(2));
+        assert_eq!(eta_secs(2000, 2000, 2000.0), None);
+    }
+}

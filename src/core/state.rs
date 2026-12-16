@@ -19,6 +19,8 @@ struct Inner {
     pub gateway_mode: std::sync::atomic::AtomicBool,
     /// Peers with a live encrypted TCP session right now (vs merely seen via UDP)
     pub connected:    RwLock<HashSet<NodeId>>,
+    /// Smoothed ping RTT per peer (ms), measured via Ping/Pong echo.
+    pub latency_ms:   RwLock<HashMap<NodeId, f64>>,
 }
 
 impl AppState {
@@ -40,6 +42,7 @@ impl AppState {
             pending_reqs: Mutex::new(Vec::new()),
             gateway_mode: std::sync::atomic::AtomicBool::new(false),
             connected:    RwLock::new(HashSet::new()),
+            latency_ms:   RwLock::new(HashMap::new()),
         }))
     }
 
@@ -63,10 +66,23 @@ impl AppState {
     pub async fn remove_peer(&self, id: &str) {
         self.0.peers.write().await.remove(id);
         self.0.connected.write().await.remove(id);
+        self.0.latency_ms.write().await.remove(id);
+    }
+    pub async fn record_latency(&self, id: &str, rtt_ms: f64) {
+        let mut m = self.0.latency_ms.write().await;
+        let e = m.entry(id.to_string()).or_insert(rtt_ms);
+        *e = ema(*e, rtt_ms);
+    }
+    /// Mean smoothed RTT across peers that have answered a ping.
+    pub async fn avg_latency_ms(&self) -> Option<f64> {
+        let m = self.0.latency_ms.read().await;
+        if m.is_empty() { None } else { Some(m.values().sum::<f64>() / m.len() as f64) }
     }
     pub async fn set_connected(&self, id: &str, on: bool) {
         let mut c = self.0.connected.write().await;
         if on { c.insert(id.to_string()); } else { c.remove(id); }
+        drop(c);
+        if !on { self.0.latency_ms.write().await.remove(id); }
     }
     pub async fn is_connected(&self, id: &str) -> bool { self.0.connected.read().await.contains(id) }
     pub async fn connected_count(&self) -> usize { self.0.connected.read().await.len() }
@@ -81,6 +97,13 @@ impl AppState {
 
     pub async fn channel_names(&self) -> Vec<String> {
         self.0.channels.lock().await.iter().map(|c| c.name.clone()).collect()
+    }
+    /// Non-system message count per channel (the number in the sidebar).
+    pub async fn channel_counts(&self) -> Vec<usize> {
+        use crate::core::types::MessageContent;
+        self.0.channels.lock().await.iter()
+            .map(|c| c.messages.iter().filter(|m| !matches!(m.content, MessageContent::System(_))).count())
+            .collect()
     }
     pub async fn channel_unreads(&self) -> Vec<usize> {
         self.0.channels.lock().await.iter().map(|c| c.unread).collect()
@@ -231,5 +254,18 @@ impl AppState {
         self.0.peers.write().await.clear();
         self.0.transfers.lock().await.clear();
         self.0.pending_reqs.lock().await.clear();
+    }
+}
+
+/// Exponential smoothing so one slow ping doesn't spike the readout.
+pub fn ema(prev: f64, sample: f64) -> f64 { prev * 0.7 + sample * 0.3 }
+
+#[cfg(test)]
+mod tests {
+    use super::ema;
+    #[test]
+    fn ema_smooths() {
+        assert!((ema(10.0, 10.0) - 10.0).abs() < 1e-9);
+        assert!(ema(10.0, 100.0) < 50.0);
     }
 }

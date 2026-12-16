@@ -297,7 +297,7 @@ impl Mesh {
                 self.state.add_transfer(FileTransfer {
                     id: tid.clone(), filename: fname.clone(), size,
                     transferred: 0, direction: TransferDirection::Sending,
-                    peer_nick, status: TransferStatus::Pending,
+                    peer_nick, status: TransferStatus::Pending, started_at: chrono::Utc::now(),
                 }).await;
 
                 let offer = AppMessage::FileOffer { name: fname, size, transfer_id: tid.clone(), from_id: self_id.to_string() };
@@ -505,6 +505,12 @@ async fn unregister(ctx: &Ctx, peer_id: &str, gen: u64) {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 async fn write_loop(
     half: tokio::net::tcp::OwnedWriteHalf,
     mut hi: mpsc::Receiver<WirePacket>,
@@ -514,13 +520,13 @@ async fn write_loop(
     let mut writer = BufWriter::with_capacity(64 * 1024, half);
     let mut ping = time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    ping.tick().await; // consume immediate tick
+    // First tick fires immediately: latency shows up at connect, not +10s.
     loop {
         let pkt = tokio::select! {
             biased; // chat/acks always before file chunks
             p = hi.recv() => match p { Some(p) => p, None => break },
             p = lo.recv() => match p { Some(p) => p, None => break },
-            _ = ping.tick() => WirePacket::Ping { node_id: self_id.clone() },
+            _ = ping.tick() => WirePacket::Ping { node_id: self_id.clone(), ts_ms: now_ms() },
         };
         if !write_frame(&mut writer, &pkt).await { break; }
         // Batch whatever else is already queued, then flush once.
@@ -562,7 +568,19 @@ async fn read_loop(
                 let Ok(app) = serde_json::from_slice::<AppMessage>(&plaintext) else { continue };
                 handle_app_msg(app, &their_id, &their_nick, &conn, &ctx).await;
             }
-            WirePacket::Ping { .. } => {}
+            WirePacket::Ping { ts_ms, .. } => {
+                if ts_ms > 0 {
+                    let _ = conn.hi.try_send(WirePacket::Pong {
+                        node_id: ctx.self_id.clone(), ts_ms,
+                    });
+                }
+            }
+            WirePacket::Pong { ts_ms, .. } => {
+                if ts_ms > 0 {
+                    let rtt = now_ms().saturating_sub(ts_ms) as f64;
+                    if rtt < 30_000.0 { ctx.state.record_latency(&their_id, rtt).await; }
+                }
+            }
             WirePacket::Goodbye { .. } => break,
             _ => {}
         }
@@ -600,7 +618,7 @@ async fn handle_app_msg(
             ctx.state.add_transfer(FileTransfer {
                 id: transfer_id.clone(), filename: name.clone(), size,
                 transferred: 0, direction: TransferDirection::Receiving,
-                peer_nick: their_nick.to_string(), status: TransferStatus::Pending,
+                peer_nick: their_nick.to_string(), status: TransferStatus::Pending, started_at: chrono::Utc::now(),
             }).await;
             let _ = ctx.event_tx.send(NetEvent::FileOfferReceived {
                 from_id, from_nick: their_nick.to_string(),
