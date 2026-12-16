@@ -23,43 +23,57 @@ use tui::app::App;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<()> {
-    print!("\x1b[2J\x1b[H");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("mshwisper {} — zero-config encrypted LAN mesh chat", env!("CARGO_PKG_VERSION"));
+        println!();
+        println!("USAGE:");
+        println!("  mshwisper [nickname]        start (prompts for a nickname if omitted)");
+        println!("  mshwisper --help            this help");
+        println!("  mshwisper --version         version");
+        println!();
+        println!("ENV:");
+        println!("  MSHWISPER_NICK              nickname (same as the argument)");
+        println!("  MSHWISPER_TCP_PORT          session port   (default 47801)");
+        println!("  MSHWISPER_DISCOVERY_PORT    discovery port (default 47800)");
+        println!("  MSHWISPER_PEER              dial ip:port directly (VPN / no broadcast)");
+        println!();
+        println!("Peers on the same LAN find each other automatically. Press F1");
+        println!("inside the app for keys and commands. Ctrl+X = instant kill.");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("mshwisper {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
-    println!("\x1b[38;2;80;180;255m");
-    println!("  mshwisper");
-    println!("  Zero-Config Encrypted LAN Mesh");
-    println!("\x1b[0m");
-    println!("  \x1b[38;2;80;80;120mAll traffic: ECDH Curve25519 + AES-256-GCM");
-    println!("  RAM-only footprint. Ctrl+X to instant-kill.");
-    println!("  Works on Linux (Kali), Windows CMD, and Termux.\x1b[0m");
+    print!("\x1b[2J\x1b[H");
+    println!("  \x1b[38;2;80;180;255;1m◆ mshwisper\x1b[0m  \x1b[38;2;120;120;160mv{}\x1b[0m", env!("CARGO_PKG_VERSION"));
+    println!("  \x1b[38;2;150;150;190mEncrypted LAN mesh chat — no server, no accounts, RAM only.\x1b[0m");
     println!();
 
-    // Detect environment for user hints
     let env_hint = detect_env();
     if !env_hint.is_empty() {
         println!("  \x1b[38;2;255;200;60m{}\x1b[0m", env_hint);
         println!();
     }
 
-    let nickname = loop {
-        print!("  \x1b[38;2;80;180;255mNickname:\x1b[0m ");
-        io::stdout().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let nick = input.trim().to_string();
-        if nick.is_empty() {
-            println!("  \x1b[31mNickname cannot be empty.\x1b[0m");
-            continue;
-        }
-        if nick.len() > 24 {
-            println!("  \x1b[31mMax 24 chars.\x1b[0m");
-            continue;
-        }
-        if nick.contains(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-            println!("  \x1b[31mAlphanumeric, _ and - only.\x1b[0m");
-            continue;
-        }
-        break nick;
+    // Nickname from arg / env skips the prompt (and the press-enter gate).
+    let supplied = args.into_iter().find(|a| !a.starts_with('-'))
+        .or_else(|| std::env::var("MSHWISPER_NICK").ok())
+        .map(|n| n.trim().to_string())
+        .filter(|n| valid_nick(n));
+    let nickname = match supplied {
+        Some(n) => n,
+        None => loop {
+            print!("  \x1b[38;2;80;180;255mNickname:\x1b[0m ");
+            io::stdout().flush()?;
+            let mut input = String::new();
+            io::stdin().read_line(&mut input)?;
+            let nick = input.trim().to_string();
+            if valid_nick(&nick) { break nick; }
+            println!("  \x1b[31m1-24 chars, alphanumeric / _ / - only.\x1b[0m");
+        },
     };
 
     let node_id = Uuid::new_v4().to_string();
@@ -67,16 +81,11 @@ async fn main() -> Result<()> {
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "unknown".into());
 
+    println!("  \x1b[38;2;80;255;160m●\x1b[0m {}  \x1b[38;2;90;90;130mnode {} · {} · UDP :{} · TCP :{}\x1b[0m",
+        nickname, &node_id[..8], local_ip,
+        network::discovery::discovery_port(), network::session::tcp_port());
+    println!("  \x1b[38;2;90;90;130mSearching the LAN for peers…  F1 = help, Ctrl+X = kill.\x1b[0m");
     println!();
-    println!("  \x1b[38;2;80;255;160m[+]\x1b[0m Nick    : \x1b[38;2;80;180;255m{}\x1b[0m", nickname);
-    println!("  \x1b[38;2;80;255;160m[+]\x1b[0m Node ID : \x1b[38;2;80;80;120m{}\x1b[0m", &node_id[..8]);
-    println!("  \x1b[38;2;80;255;160m[+]\x1b[0m Local IP: \x1b[38;2;80;80;120m{}\x1b[0m", local_ip);
-    println!("  \x1b[38;2;80;255;160m[+]\x1b[0m Discovery: UDP :{}", network::discovery::DISCOVERY_PORT);
-    println!("  \x1b[38;2;80;255;160m[+]\x1b[0m Sessions : TCP :{}", network::session::TCP_PORT);
-    println!();
-    println!("  \x1b[38;2;60;60;90mPress Enter to start...\x1b[0m");
-    let mut dummy = String::new();
-    io::stdin().read_line(&mut dummy)?;
 
     let (net_event_tx, net_event_rx) = mpsc::channel::<NetEvent>(512);
     let (ui_cmd_tx,   ui_cmd_rx)     = mpsc::channel::<UiCommand>(256);
@@ -96,6 +105,11 @@ async fn main() -> Result<()> {
     let mut app = App::new(state, net_event_rx, ui_cmd_tx);
     app.run().await?;
     Ok(())
+}
+
+fn valid_nick(nick: &str) -> bool {
+    !nick.is_empty() && nick.len() <= 24
+        && nick.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
 fn detect_env() -> &'static str {

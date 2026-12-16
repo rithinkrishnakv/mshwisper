@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 use crate::core::types::{Channel, ChannelKind, FileTransfer, Message,
@@ -17,6 +17,8 @@ struct Inner {
     /// Join requests we've received as a group owner: group_name → [(id, nick)]
     pub pending_reqs: Mutex<Vec<(String, NodeId, String)>>,
     pub gateway_mode: std::sync::atomic::AtomicBool,
+    /// Peers with a live encrypted TCP session right now (vs merely seen via UDP)
+    pub connected:    RwLock<HashSet<NodeId>>,
 }
 
 impl AppState {
@@ -27,7 +29,7 @@ impl AppState {
             Channel::new("#web-attack"),
         ];
         channels[0].messages.push(Message::system(
-            "mshwisper online. Mesh discovery active. All traffic is end-to-end encrypted.".into(),
+            "mshwisper online — searching the LAN, traffic encrypted.".into(),
         ));
         Self(Arc::new(Inner {
             self_id, nickname,
@@ -37,6 +39,7 @@ impl AppState {
             active_ch:    Mutex::new(0),
             pending_reqs: Mutex::new(Vec::new()),
             gateway_mode: std::sync::atomic::AtomicBool::new(false),
+            connected:    RwLock::new(HashSet::new()),
         }))
     }
 
@@ -49,7 +52,24 @@ impl AppState {
     }
     pub async fn peer_count(&self) -> usize { self.0.peers.read().await.len() }
     pub async fn add_peer(&self, p: Peer)     { self.0.peers.write().await.insert(p.id.clone(), p); }
-    pub async fn remove_peer(&self, id: &str) { self.0.peers.write().await.remove(id); }
+    /// Insert or refresh a peer from a Hello. Returns true if newly seen.
+    pub async fn upsert_peer(&self, id: &str, nickname: &str, addr: std::net::SocketAddr) -> bool {
+        let mut peers = self.0.peers.write().await;
+        match peers.get_mut(id) {
+            Some(p) => { p.nickname = nickname.to_string(); p.addr = addr; p.last_seen = chrono::Utc::now(); false }
+            None => { peers.insert(id.to_string(), Peer::new(id.to_string(), nickname.to_string(), addr)); true }
+        }
+    }
+    pub async fn remove_peer(&self, id: &str) {
+        self.0.peers.write().await.remove(id);
+        self.0.connected.write().await.remove(id);
+    }
+    pub async fn set_connected(&self, id: &str, on: bool) {
+        let mut c = self.0.connected.write().await;
+        if on { c.insert(id.to_string()); } else { c.remove(id); }
+    }
+    pub async fn is_connected(&self, id: &str) -> bool { self.0.connected.read().await.contains(id) }
+    pub async fn connected_count(&self) -> usize { self.0.connected.read().await.len() }
     pub async fn update_peer_seen(&self, id: &str) {
         if let Some(p) = self.0.peers.write().await.get_mut(id) {
             p.last_seen = chrono::Utc::now();
@@ -127,7 +147,7 @@ impl AppState {
         let mut channels = self.0.channels.lock().await;
         for ch in channels.iter_mut() {
             for msg in ch.messages.iter_mut() {
-                if msg.id == msg_id && msg.status == MessageStatus::Sent {
+                if msg.id == msg_id && matches!(msg.status, MessageStatus::Sent | MessageStatus::Sending) {
                     msg.status = MessageStatus::Delivered;
                     return;
                 }
@@ -148,9 +168,17 @@ impl AppState {
     }
 
     pub async fn active_messages(&self) -> Vec<Message> {
+        self.active_messages_tail(usize::MAX).await
+    }
+    /// Only the newest `n` messages — the feed never renders more, so
+    /// don't clone the whole history every frame.
+    pub async fn active_messages_tail(&self, n: usize) -> Vec<Message> {
         let channels = self.0.channels.lock().await;
         let idx = *self.0.active_ch.lock().await;
-        channels.get(idx).map(|c| c.messages.clone()).unwrap_or_default()
+        match channels.get(idx) {
+            Some(c) => c.messages[c.messages.len().saturating_sub(n)..].to_vec(),
+            None => Vec::new(),
+        }
     }
 
     // ── Transfers ─────────────────────────────────────────────────────────────
@@ -163,7 +191,10 @@ impl AppState {
     pub async fn update_transfer_progress(&self, id: &str, bytes_done: u64) {
         if let Some(t) = self.0.transfers.lock().await.iter_mut().find(|t| t.id == id) {
             t.transferred = bytes_done;
-            t.status      = TransferStatus::Active;
+            // A late progress update must not resurrect a finished transfer.
+            if matches!(t.status, TransferStatus::Pending | TransferStatus::Active) {
+                t.status = TransferStatus::Active;
+            }
         }
     }
     pub async fn complete_transfer(&self, id: &str, ok: bool, err: Option<String>) {

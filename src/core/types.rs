@@ -171,13 +171,13 @@ pub struct GroupInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum WirePacket {
-    Hello          { node_id: NodeId, nickname: String, tcp_port: u16, is_gateway: bool },
-    KeyExchange    { node_id: NodeId, public_key: Vec<u8> },
-    KeyExchangeAck { node_id: NodeId, public_key: Vec<u8> },
+    Hello          { node_id: NodeId, nickname: String, tcp_port: u16, is_gateway: bool,
+                     #[serde(default)] reply: bool },
+    KeyExchange    { node_id: NodeId, public_key: Vec<u8>, #[serde(default)] nickname: String },
+    KeyExchangeAck { node_id: NodeId, public_key: Vec<u8>, #[serde(default)] nickname: String },
     Encrypted      { from_id: NodeId, nonce: Vec<u8>, ciphertext: Vec<u8> },
     Ping           { node_id: NodeId },
     Goodbye        { node_id: NodeId },
-    FileChunk      { transfer_id: String, chunk_index: u64, data: Vec<u8>, is_last: bool },
 }
 
 /// Inner decrypted payload sent between peers
@@ -189,6 +189,9 @@ pub enum AppMessage {
     FileOffer      { name: String, size: u64, transfer_id: String, from_id: NodeId },
     FileAccept     { transfer_id: String },
     FileReject     { transfer_id: String },
+    /// File data — inside the encrypted channel like everything else.
+    /// Base64 keeps JSON overhead at ~33% instead of ~4x for a byte array.
+    FileChunk      { transfer_id: String, chunk_index: u64, data_b64: String, is_last: bool },
     /// Group management
     GroupAnnounce  { info: GroupInfo },
     GroupJoinReq   { group_name: String, requester_id: NodeId, requester_nick: String },

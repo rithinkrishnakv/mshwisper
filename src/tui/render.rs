@@ -20,7 +20,8 @@ pub struct RenderSnapshot {
     pub channel_kinds:   Vec<ChannelKind>,
     pub active_idx:      usize,
     pub messages:        Vec<Message>,
-    pub peer_nicks:      Vec<String>,
+    /// (nickname, has-live-session) — sorted by nickname
+    pub peers:           Vec<(String, bool)>,
     pub transfers:       Vec<FileTransfer>,
     pub is_gateway:      bool,
     pub self_nick:       String,
@@ -101,29 +102,52 @@ impl Renderer {
         let help_rect = Rect::new(area.x + area.width.saturating_sub(8), area.y, 8, 1);
         regions.push(ClickRegion { rect: help_rect, action: ClickAction::OpenHelp });
 
-        let line = Line::from(vec![
-            Span::styled(" ◆ mshwisper ", Style::default().fg(Color::Black).bg(Color::Rgb(80,180,255)).add_modifier(Modifier::BOLD)),
-            Span::styled(" MESH:ONLINE ", Style::default().fg(Color::Rgb(80,255,160)).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {} peer{} ", snap.peer_nicks.len(), if snap.peer_nicks.len()==1{""} else {"s"}),
-                Style::default().fg(Color::Rgb(120,120,160))),
+        // Honest status: ONLINE only when a session is actually live.
+        let connected = snap.peers.iter().filter(|(_, c)| *c).count();
+        let seen = snap.peers.len();
+        let (status, status_color) = if connected > 0 {
+            (format!(" \u{25cf} ONLINE \u{b7} {connected} connected "), Color::Rgb(80,255,160))
+        } else if seen > 0 {
+            (format!(" \u{25d0} RECONNECTING \u{b7} {seen} seen "), Color::Rgb(255,200,60))
+        } else {
+            (" \u{25cb} SEARCHING \u{b7} no peers yet ".to_string(), Color::Rgb(255,200,60))
+        };
+        let left = vec![
+            Span::styled(" \u{25c6} mshwisper ", Style::default().fg(Color::Black).bg(Color::Rgb(80,180,255)).add_modifier(Modifier::BOLD)),
+            Span::styled(status, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
             gw,
             pending_badge,
-            Span::styled(format!("  {} ", snap.self_nick),
-                Style::default().fg(Color::Rgb(100,100,140)).add_modifier(Modifier::ITALIC)),
-            Span::styled(" [F1:help] ", Style::default().fg(Color::Rgb(60,60,100))),
-        ]);
-        f.render_widget(Paragraph::new(line).style(Style::default().bg(Color::Rgb(12,12,20))), area);
+        ];
+        let right = format!("{} \u{b7} F1 help ", snap.self_nick);
+        let left_w: usize = left.iter().map(|sp| sp.content.chars().count()).sum();
+        let pad = (area.width as usize).saturating_sub(left_w + right.chars().count());
+        let mut spans = left;
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(right, Style::default().fg(Color::Rgb(100,100,140))));
+        f.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(12,12,20))), area);
     }
 
     // ── Body ──────────────────────────────────────────────────────────────────
     fn draw_body(&self, f: &mut Frame, area: Rect, app: &App, snap: &RenderSnapshot, regions: &mut Vec<ClickRegion>) {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(18), Constraint::Percentage(52), Constraint::Percentage(30)])
-            .split(area);
-        self.draw_sidebar(f, cols[0], snap, regions);
-        self.draw_feed(f, cols[1], app, snap, regions);
-        self.draw_arsenal(f, cols[2], snap);
+        // Responsive: commands/transfers column needs room to be readable;
+        // below ~100 cols the feed wins, below ~64 the sidebar goes too,
+        // so a narrow Termux window is still a usable chat.
+        if area.width >= 100 {
+            let cols = Layout::default().direction(Direction::Horizontal)
+                .constraints([Constraint::Length(24), Constraint::Min(40), Constraint::Length(34)])
+                .split(area);
+            self.draw_sidebar(f, cols[0], snap, regions);
+            self.draw_feed(f, cols[1], app, snap, regions);
+            self.draw_arsenal(f, cols[2], snap);
+        } else if area.width >= 64 {
+            let cols = Layout::default().direction(Direction::Horizontal)
+                .constraints([Constraint::Length(22), Constraint::Min(30)])
+                .split(area);
+            self.draw_sidebar(f, cols[0], snap, regions);
+            self.draw_feed(f, cols[1], app, snap, regions);
+        } else {
+            self.draw_feed(f, area, app, snap, regions);
+        }
     }
 
     // ── Sidebar: channels + operators ─────────────────────────────────────────
@@ -166,15 +190,21 @@ impl Renderer {
             Span::styled(format!("{} (you)", snap.self_nick),
                 Style::default().fg(Color::Rgb(80,180,255)).add_modifier(Modifier::ITALIC)),
         ]))];
-        if snap.peer_nicks.is_empty() {
+        if snap.peers.is_empty() {
             op_items.push(ListItem::new(
-                Span::styled("   waiting…", Style::default().fg(Color::Rgb(60,60,90)).add_modifier(Modifier::ITALIC))
+                Span::styled("   searching LAN\u{2026}", Style::default().fg(Color::Rgb(60,60,90)).add_modifier(Modifier::ITALIC))
             ));
         } else {
-            for nick in &snap.peer_nicks {
+            for (nick, connected) in &snap.peers {
+                let (dot, color, suffix) = if *connected {
+                    (" \u{25cf} ", Color::Rgb(80,255,160), "")
+                } else {
+                    (" \u{25d0} ", Color::Rgb(255,200,60), " (reconnecting)")
+                };
                 op_items.push(ListItem::new(Line::from(vec![
-                    Span::styled(" ● ", Style::default().fg(Color::Rgb(80,255,160))),
+                    Span::styled(dot, Style::default().fg(color)),
                     Span::styled(nick.clone(), Style::default().fg(Color::Rgb(200,200,230))),
+                    Span::styled(suffix, Style::default().fg(Color::Rgb(120,110,70)).add_modifier(Modifier::ITALIC)),
                 ])));
             }
         }
@@ -220,8 +250,8 @@ impl Renderer {
                             Style::default().fg(Color::Rgb(220,220,255)).add_modifier(Modifier::BOLD)),
                         Span::styled(scroll_hint,
                             Style::default().fg(Color::Rgb(255,200,60))),
-                        Span::styled(" [↑][↓] ",
-                            Style::default().fg(Color::Rgb(50,50,80))),
+                        Span::styled(" \u{b7} encrypted ",
+                            Style::default().fg(Color::Rgb(50,90,70))),
                     ]))
                     .borders(Borders::ALL).border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(Color::Rgb(40,40,65)))
@@ -244,7 +274,7 @@ impl Renderer {
                 .filter(|m| matches!(&m.content, MessageContent::Command(_)))
                 .collect();
             if cmds.is_empty() {
-                vec![ListItem::new(Span::styled("  no commands yet",
+                vec![ListItem::new(Span::styled("  /cmd broadcasts land here",
                     Style::default().fg(Color::Rgb(60,60,90)).add_modifier(Modifier::ITALIC)))]
             } else {
                 cmds.iter().rev().take(10).flat_map(|m| {
@@ -268,7 +298,7 @@ impl Renderer {
         f.render_widget(
             List::new(cmd_items).block(
                 Block::default()
-                    .title(Span::styled(" ARSENAL ", Style::default().fg(Color::Rgb(255,200,60)).add_modifier(Modifier::BOLD)))
+                    .title(Span::styled(" COMMANDS ", Style::default().fg(Color::Rgb(255,200,60)).add_modifier(Modifier::BOLD)))
                     .borders(Borders::ALL).border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(Color::Rgb(40,40,65)))
                     .style(Style::default().bg(Color::Rgb(10,10,18)))
@@ -278,30 +308,36 @@ impl Renderer {
 
         // File transfers
         let xfer_items: Vec<ListItem> = if snap.transfers.is_empty() {
-            vec![ListItem::new(Span::styled("  no transfers",
+            vec![ListItem::new(Span::styled("  /mshsend <peer> <file>",
                 Style::default().fg(Color::Rgb(60,60,90)).add_modifier(Modifier::ITALIC)))]
         } else {
-            snap.transfers.iter().map(|t| {
+            snap.transfers.iter().rev().take(6).flat_map(|t| {
                 let (color, status_str) = match &t.status {
                     TransferStatus::Active    => (Color::Rgb(80,200,255), "active"),
-                    TransferStatus::Complete  => (Color::Rgb(80,255,160), "done ✓"),
+                    TransferStatus::Complete  => (Color::Rgb(80,255,160), "done \u{2713}"),
                     TransferStatus::Failed(_) => (Color::Rgb(255,80,80),  "failed"),
-                    TransferStatus::Pending   => (Color::Rgb(255,200,60), "pending"),
+                    TransferStatus::Pending   => (Color::Rgb(255,200,60), "waiting"),
                 };
                 let dir = match t.direction {
-                    TransferDirection::Sending   => "▲",
-                    TransferDirection::Receiving => "▼",
+                    TransferDirection::Sending   => "\u{25b2} to",
+                    TransferDirection::Receiving => "\u{25bc} from",
                 };
                 let pct    = t.progress_pct();
                 let bw     = 10usize;
                 let filled = (bw * pct as usize / 100).min(bw);
-                let bar    = format!("{}{}", "█".repeat(filled), "░".repeat(bw - filled));
-                let fname: String = t.filename.chars().take(14).collect();
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("  {} {:<14} ", dir, fname), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                    Span::raw("\n"),
-                    Span::styled(format!("    {} {:>3}% {}", bar, pct, status_str), Style::default().fg(color)),
-                ]))
+                let bar    = format!("{}{}", "\u{2588}".repeat(filled), "\u{2591}".repeat(bw - filled));
+                let fname: String = t.filename.chars().take(20).collect();
+                vec![
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("  {fname} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{dir} {}", t.peer_nick), Style::default().fg(Color::Rgb(110,110,150))),
+                    ])),
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("  {bar} {pct:>3}% "), Style::default().fg(color)),
+                        Span::styled(format!("{} \u{b7} {status_str}", human_size(t.size)),
+                            Style::default().fg(Color::Rgb(110,110,150))),
+                    ])),
+                ]
             }).collect()
         };
         f.render_widget(
@@ -322,7 +358,7 @@ impl Renderer {
             let c = if app.status_error { Color::Rgb(255,80,80) } else { Color::Rgb(80,255,160) };
             (format!(" {} ", msg), c)
         } else {
-            (" F1:help  PgUp/Dn:channel  ↑↓:scroll  /join /cmd /group /gateway  Ctrl+X:KILL".into(),
+            (" F1 help \u{b7} PgUp/PgDn channel \u{b7} \u{2191}\u{2193} scroll/history \u{b7} /join /cmd /mshsend /group \u{b7} Ctrl+X kill".into(),
              Color::Rgb(60,60,90))
         };
         f.render_widget(Paragraph::new(text).style(Style::default().fg(fg).bg(Color::Rgb(8,8,14))), area);
@@ -331,7 +367,7 @@ impl Renderer {
     // ── Input ─────────────────────────────────────────────────────────────────
     fn draw_input(&self, f: &mut Frame, area: Rect, app: &App) {
         let block = Block::default()
-            .title(Span::styled(" INPUT ", Style::default().fg(Color::Rgb(80,180,255))))
+            .title(Span::styled(" \u{203a} ", Style::default().fg(Color::Rgb(80,180,255))))
             .borders(Borders::ALL).border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Rgb(50,80,130)))
             .style(Style::default().bg(Color::Rgb(8,8,16)));
@@ -340,7 +376,7 @@ impl Renderer {
 
         let line = if app.input_buf.is_empty() {
             Line::from(Span::styled(
-                "  Type a message, or /join  /cmd  /group  /gateway  /help  /quit",
+                "  Message\u{2026}  (/help for commands)",
                 Style::default().fg(Color::Rgb(45,45,70)),
             ))
         } else {
@@ -502,12 +538,13 @@ impl Renderer {
             Line::from(vec![Span::styled("  /group <name>        ", k), Span::styled("Create a private group (invite-only)", d)]),
             Line::from(vec![Span::styled("  /request <grp> <id>  ", k), Span::styled("Request to join a private group", d)]),
             Line::from(vec![Span::styled("  /cmd <shell syntax>  ", k), Span::styled("Broadcast command to all operators", d)]),
+            Line::from(vec![Span::styled("  /mshsend <nick> <f>  ", k), Span::styled("Send a file (encrypted, they accept first)", d)]),
             Line::from(vec![Span::styled("  /gateway <ip:port>   ", k), Span::styled("Bridge this node to another subnet", d)]),
             Line::from(vec![Span::styled("  /quit                ", k), Span::styled("Graceful exit (wipes all session data)", d)]),
             Line::from(""),
             Line::from(Span::styled("  MESSAGE TICKS", h)),
-            Line::from(vec![Span::styled("  ·   ", k), Span::styled("Sending (no peers yet)", d)]),
-            Line::from(vec![Span::styled("  ✓   ", k), Span::styled("Sent to at least one peer", d)]),
+            Line::from(vec![Span::styled("  ·   ", k), Span::styled("Queued \u{2014} sends when a peer connects", d)]),
+            Line::from(vec![Span::styled("  ✓   ", k), Span::styled("Sent to connected peers", d)]),
             Line::from(vec![Span::styled("  ✓✓  ", k), Span::styled("Delivered (peer acknowledged)", d)]),
             Line::from(""),
             Line::from(Span::styled("  SECURITY", h)),

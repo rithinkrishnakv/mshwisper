@@ -35,6 +35,7 @@ pub struct App {
     pub scroll_offset:    usize,
     pub status_msg:       Option<String>,
     pub status_error:     bool,
+    status_since:         Option<std::time::Instant>,
 
     pub file_offer:       Option<(String, u64, String, String)>,
     pub show_help:        bool,
@@ -50,7 +51,7 @@ impl App {
             state, cmd_tx, event_rx,
             input_buf: String::new(), cursor_pos: 0, yank_buf: String::new(),
             history: Vec::new(), history_idx: None, input_draft: String::new(),
-            scroll_offset: 0, status_msg: None, status_error: false,
+            scroll_offset: 0, status_msg: None, status_error: false, status_since: None,
             file_offer: None, show_help: false, show_join_requests: false,
             click_regions: Vec::new(),
         }
@@ -59,6 +60,19 @@ impl App {
     pub fn set_status(&mut self, msg: String, err: bool) {
         self.status_msg   = Some(msg);
         self.status_error = err;
+        self.status_since = Some(std::time::Instant::now());
+    }
+    /// Status messages are transient — clear after a few seconds so the
+    /// bar goes back to showing key hints instead of stale news.
+    fn expire_status(&mut self) -> bool {
+        if let Some(t) = self.status_since {
+            if t.elapsed() > Duration::from_secs(6) {
+                self.status_msg = None;
+                self.status_since = None;
+                return true;
+            }
+        }
+        false
     }
 
     // ── Editing ───────────────────────────────────────────────────────────────
@@ -132,43 +146,44 @@ impl App {
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
 
-        let tick = Duration::from_millis(16);
-        let mut last = std::time::Instant::now();
-
+        // Redraw only when something actually changed. The old loop
+        // snapshotted + redrew the whole UI every 16ms forever — pure
+        // CPU/battery burn, worst on Termux. Idle now costs ~nothing:
+        // we block on input with a short poll so net events still land
+        // promptly, and only build a snapshot when we're going to draw.
+        let mut dirty = true;
         loop {
-            // Snapshot state
-            let snap = self.build_snapshot().await;
+            if self.expire_status() { dirty = true; }
+            if dirty {
+                let snap = self.build_snapshot().await;
+                let regions = {
+                    let app_ref = &*self;
+                    let mut captured: Vec<ClickRegion> = Vec::new();
+                    terminal.draw(|f| {
+                        captured = Renderer::new().draw(f, app_ref, &snap);
+                    })?;
+                    captured
+                };
+                self.click_regions = regions;
+                dirty = false;
+            }
 
-            // Draw + capture click regions
-            let regions = {
-                let app_ref = &*self;
-                let mut captured: Vec<ClickRegion> = Vec::new();
-                terminal.draw(|f| {
-                    captured = Renderer::new().draw(f, app_ref, &snap);
-                })?;
-                captured
-            };
-            self.click_regions = regions;
-
-            // Poll input
-            let timeout = tick.checked_sub(last.elapsed()).unwrap_or(Duration::ZERO);
-            if event::poll(timeout)? {
+            if event::poll(Duration::from_millis(100))? {
                 match event::read()? {
                     Event::Key(key) => {
+                        dirty = true;
                         // Kill switch
                         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('x') {
                             self.kill_switch(&mut terminal).await?;
                             return Ok(());
                         }
-                        // F1
                         if key.code == KeyCode::F(1) { self.show_help = !self.show_help; continue; }
                         if self.show_help {
                             if matches!(key.code, KeyCode::Esc | KeyCode::F(1)) { self.show_help = false; }
                             continue;
                         }
-                        // Join requests popup: A / D
-                        if self.show_join_requests {
-                            if matches!(key.code, KeyCode::Esc) { self.show_join_requests = false; continue; }
+                        if self.show_join_requests && matches!(key.code, KeyCode::Esc) {
+                            self.show_join_requests = false; continue;
                         }
                         // File offer Y/N
                         if let Some((fname, _sz, tid, _nick)) = self.file_offer.clone() {
@@ -176,7 +191,7 @@ impl App {
                                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                                     let _ = self.cmd_tx.send(UiCommand::AcceptFile { transfer_id: tid }).await;
                                     self.file_offer = None;
-                                    self.set_status(format!("Downloading {}…", fname), false);
+                                    self.set_status(format!("Downloading {fname}…"), false);
                                 }
                                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                                     let _ = self.cmd_tx.send(UiCommand::RejectFile { transfer_id: tid }).await;
@@ -190,8 +205,10 @@ impl App {
                         if InputHandler::handle(self, key).await == InputResult::Quit { break; }
                     }
                     Event::Mouse(mouse) => {
+                        dirty = true;
                         self.handle_mouse(mouse).await;
                     }
+                    Event::Resize(_, _) => { dirty = true; }
                     _ => {}
                 }
             }
@@ -199,12 +216,10 @@ impl App {
             // Drain network events
             loop {
                 match self.event_rx.try_recv() {
-                    Ok(ev) => self.handle_net_event(ev).await,
+                    Ok(ev) => { dirty = true; self.handle_net_event(ev).await; }
                     Err(_) => break,
                 }
             }
-
-            if last.elapsed() >= tick { last = std::time::Instant::now(); }
         }
 
         self.graceful_shutdown(&mut terminal).await?;
@@ -290,9 +305,8 @@ impl App {
                 )).await;
                 self.scroll_offset = 0;
             }
-            NetEvent::PeerLeft(id) => {
-                let nick = { let p = self.state.peers().await; p.get(&id).map(|x| x.nickname.clone()).unwrap_or_else(|| id.clone()) };
-                self.state.push_message(crate::core::types::Message::system(format!("[-] {} left", nick))).await;
+            NetEvent::PeerLeft(nick) => {
+                self.state.push_message(crate::core::types::Message::system(format!("[-] {nick} left"))).await;
             }
             NetEvent::MessageReceived(_)             => { self.scroll_offset = 0; }
             NetEvent::MessageDelivered { msg_id }    => { self.state.mark_delivered(&msg_id).await; }
@@ -342,15 +356,23 @@ impl App {
         let channel_unreads = self.state.channel_unreads().await;
         let channel_kinds   = self.state.channel_kinds().await;
         let active_idx      = self.state.active_channel_index().await;
-        let messages        = self.state.active_messages().await;
-        let peer_nicks      = { let p = self.state.peers().await; p.values().map(|p| p.nickname.clone()).collect() };
+        let messages        = self.state.active_messages_tail(300).await;
+        let peers           = {
+            let p = self.state.peers().await;
+            let mut v: Vec<(String, bool)> = Vec::with_capacity(p.len());
+            for peer in p.values() {
+                v.push((peer.nickname.clone(), self.state.is_connected(&peer.id).await));
+            }
+            v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            v
+        };
         let transfers       = self.state.transfers().await;
         let is_gateway      = self.state.is_gateway();
         let self_nick       = self.state.nickname().to_string();
         let self_id         = self.state.self_id().to_string();
         let pending_reqs    = self.state.pending_requests().await;
         RenderSnapshot { channel_names, channel_unreads, channel_kinds, active_idx,
-                         messages, peer_nicks, transfers, is_gateway, self_nick, self_id, pending_reqs }
+                         messages, peers, transfers, is_gateway, self_nick, self_id, pending_reqs }
     }
 
     async fn graceful_shutdown(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {

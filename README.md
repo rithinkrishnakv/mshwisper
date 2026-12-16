@@ -59,11 +59,13 @@ mshwisper is a terminal mesh chat tool that works entirely on your **local netwo
 | Decentralized mesh (no server) | ✅ Live |
 | Multi-channel chat (`/join`) | ✅ Live |
 | Private groups with join-request flow (`/group`, `/request`) | ✅ Live |
-| Command broadcast to team (`/cmd`) — shown in Arsenal | ✅ Live (text broadcast only, does NOT execute anything) |
-| Chunked file transfer (`/mshsend`) | ✅ Live |
+| Command broadcast to team (`/cmd`) — shown in Commands | ✅ Live (text broadcast only, does NOT execute anything) |
+| Chunked file transfer (`/mshsend`) — encrypted, chat keeps flowing during transfer | ✅ Live |
 | File offer popup with Y/N accept | ✅ Live |
 | Files saved to `~/Downloads/` | ✅ Live |
-| Message delivery ticks (· ✓ ✓✓) | ✅ Live |
+| Message delivery ticks (· queued, ✓ sent, ✓✓ peer-acked) | ✅ Live |
+| Auto-reconnect with backoff + offline outbox (queued chat flushes on reconnect) | ✅ Live |
+| Seed peer dial (`MSHWISPER_PEER=ip:port`) for VPN / no-broadcast networks | ✅ Live |
 | Mouse interaction (click channels, accept/deny, scroll) | ✅ Live |
 | Message history navigation (↑/↓) | ✅ Live |
 | Full line editing (Ctrl+K/U/V/W, word-move) | ✅ Live |
@@ -72,7 +74,7 @@ mshwisper is a terminal mesh chat tool that works entirely on your **local netwo
 | Secure wipe on `/quit` and `Ctrl+X` | ✅ Live |
 | Cross-platform: Linux, Windows, Android Termux | ✅ Live |
 
-> **Note on `/cmd`:** It broadcasts the text of a command to all peers so the team sees it in the Arsenal column. It does **not** execute shell commands on remote machines. That would be a backdoor, not a feature.
+> **Note on `/cmd`:** It broadcasts the text of a command to all peers so the team sees it in the Commands column. It does **not** execute shell commands on remote machines. That would be a backdoor, not a feature.
 
 > **Note on `/gateway`:** Establishes a TCP connection to the target address and marks this node as a gateway. Full packet-level routing between two isolated subnets is not yet implemented.
 
@@ -157,7 +159,7 @@ cargo build --release
 | `/deny <#group> <requester_id>` | Deny a join request |
 | `/requests` | Toggle the join-requests popup |
 | `/mshsend <peer_nick> <path>` | Send a file to a specific peer |
-| `/cmd <text>` | Broadcast a command string to the whole team (Arsenal column) |
+| `/cmd <text>` | Broadcast a command string to the whole team (Commands column) |
 | `/gateway <ip:port>` | Connect to a gateway node on another subnet |
 | `/help` | Toggle help overlay (also F1) |
 | `/quit` | Graceful exit — wipes all session data from RAM |
@@ -191,7 +193,6 @@ cargo build --release
 
 - **Click a channel** in the sidebar to switch to it
 - **Scroll wheel** scrolls the message feed
-- **Click `[↑][↓]`** in the feed title bar to scroll
 - **Click `[Y] Accept` / `[N] Reject`** on file offer popups
 - **Click `[A] Approve` / `[D] Deny`** on join request popups
 - **Click anywhere** on the help overlay to close it
@@ -206,7 +207,7 @@ Own messages show delivery status in the bottom-right corner:
 
 | Symbol | Meaning |
 |---|---|
-| `·` | Sending (no peers connected yet) |
+| `·` | Queued — no peer connected yet, sends automatically on connect |
 | `✓` | Sent to at least one peer |
 | `✓✓` | Delivered — peer acknowledged receipt |
 
@@ -236,7 +237,7 @@ Open channels (`/join`) are free for anyone on the mesh. Private groups (`/group
 
 ```
 TUI thread (ratatui / crossterm)
-  16 ms render tick · non-blocking mpsc drain · mouse regions tracked per frame
+  redraw-on-change (idle ≈ 0 CPU) · non-blocking mpsc drain · mouse regions per frame
          │
          │  UiCommand / NetEvent  (bounded mpsc channels)
          │
@@ -262,7 +263,7 @@ Wire frame:
 ```mermaid
 flowchart TB
     subgraph TUI["TUI thread (ratatui / crossterm)"]
-        R["16ms render tick<br/>non-blocking mpsc drain<br/>mouse regions per frame"]
+        R["redraw-on-change, idle ~0 CPU<br/>non-blocking mpsc drain<br/>mouse regions per frame"]
     end
 
     R <--> CH["UiCommand / NetEvent<br/>(bounded mpsc channels)"]
@@ -297,13 +298,17 @@ flowchart TB
 | 47800 | UDP | Peer discovery broadcast |
 | 47801 | TCP | Encrypted peer sessions |
 
+Ports and nickname are overridable: `mshwisper [nickname]`, `--help`, `--version`,
+and env `MSHWISPER_NICK`, `MSHWISPER_TCP_PORT`, `MSHWISPER_DISCOVERY_PORT`,
+`MSHWISPER_PEER=ip:port` (dial a known node directly when broadcast can't reach it).
+
 <div align="right"><a href="#mshwisper">↑ back to top</a></div>
 
 ---
 
 ## Security properties
 
-- All wire traffic is AES-256-GCM encrypted after handshake
+- All session traffic (chat, commands, file chunks, acks) is AES-256-GCM encrypted after handshake; only discovery Hellos, handshake public keys, and keepalive pings are plaintext metadata
 - Keys are ephemeral per session — forward secrecy
 - Zero disk writes — nothing survives process exit
 - `/quit` and `Ctrl+X` both explicitly overwrite input/yank buffers and call `wipe()` on all state before exit

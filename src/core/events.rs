@@ -4,7 +4,8 @@ use super::types::{GroupInfo, Message, NodeId};
 #[derive(Clone, Debug)]
 pub enum NetEvent {
     PeerJoined(crate::core::types::Peer),
-    PeerLeft(NodeId),
+    /// Display name of the peer that left (record may already be gone)
+    PeerLeft(String),
     MessageReceived(Message),
     MessageDelivered { msg_id: String },
     FileOfferReceived {
