@@ -74,7 +74,7 @@ mshwisper is a terminal mesh chat tool that works entirely on your **local netwo
 | Secure wipe on `/quit` and `Ctrl+X` | ✅ Live |
 | Cross-platform: Linux, Windows, Android Termux | ✅ Live |
 | Neon TUI (v0.3): header status, mesh quality/latency/uptime, inline transfer cards | ✅ Live |
-| Bluetooth mesh transport | 🚧 Planned — header shows BT 0 peers until it ships |
+| Bluetooth RFCOMM transport (Linux spike) | 🧪 Opt-in: `MSHWISPER_BT=1` listen, `MSHWISPER_BT_PEER=AA:BB:..` dial paired device. Manual discovery, Windows/Termux not yet |
 
 > **Note on `/cmd`:** It broadcasts the text of a command to all peers so the team sees it in the Commands column. It does **not** execute shell commands on remote machines. That would be a backdoor, not a feature.
 
@@ -303,6 +303,13 @@ flowchart TB
 Ports and nickname are overridable: `mshwisper [nickname]`, `--help`, `--version`,
 and env `MSHWISPER_NICK`, `MSHWISPER_TCP_PORT`, `MSHWISPER_DISCOVERY_PORT`,
 `MSHWISPER_PEER=ip:port` (dial a known node directly when broadcast can't reach it).
+
+**Bluetooth (v0.4 spike, Linux only):** RFCOMM channel 22, same encrypted
+session as LAN. `MSHWISPER_BT=1` listens; `MSHWISPER_BT_PEER=AA:BB:CC:DD:EE:FF`
+dials an already-paired device (pair in your OS first). Discovery is manual
+for now — SDP browse is next. Needs a real adapter + BlueZ (VirtualBox needs
+USB passthrough). Windows (`AF_BTH`) and Termux BT are not implemented yet.
+Range ~10 m; chat yes, big files slow. Header BT count = live RFCOMM sessions.
 
 <div align="right"><a href="#mshwisper">↑ back to top</a></div>
 

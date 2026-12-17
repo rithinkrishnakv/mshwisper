@@ -37,6 +37,8 @@ async fn main() -> Result<()> {
         println!("  MSHWISPER_TCP_PORT          session port   (default 47801)");
         println!("  MSHWISPER_DISCOVERY_PORT    discovery port (default 47800)");
         println!("  MSHWISPER_PEER              dial ip:port directly (VPN / no broadcast)");
+        println!("  MSHWISPER_BT=1              Bluetooth RFCOMM listen (Linux spike)");
+        println!("  MSHWISPER_BT_PEER           dial paired BT device AA:BB:CC:DD:EE:FF");
         println!();
         println!("Peers on the same LAN find each other automatically. Press F1");
         println!("inside the app for keys and commands. Ctrl+X = instant kill.");

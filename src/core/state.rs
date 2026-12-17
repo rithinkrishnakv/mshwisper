@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 use crate::core::types::{Channel, ChannelKind, FileTransfer, Message,
                           MessageStatus, NodeId, Peer, TransferStatus};
+use crate::network::transport::TransportKind;
 
 #[derive(Clone)]
 pub struct AppState(Arc<Inner>);
@@ -17,8 +18,11 @@ struct Inner {
     /// Join requests we've received as a group owner: group_name → [(id, nick)]
     pub pending_reqs: Mutex<Vec<(String, NodeId, String)>>,
     pub gateway_mode: std::sync::atomic::AtomicBool,
-    /// Peers with a live encrypted TCP session right now (vs merely seen via UDP)
-    pub connected:    RwLock<HashSet<NodeId>>,
+    /// Peers with a live encrypted session right now (vs merely seen via
+    /// UDP), tagged with the transport the session rides on.
+    pub connected:    RwLock<HashMap<NodeId, TransportKind>>,
+    /// Bluetooth listener/dialer active (env opt-in, adapter present).
+    pub bt_active:    std::sync::atomic::AtomicBool,
     /// Smoothed ping RTT per peer (ms), measured via Ping/Pong echo.
     pub latency_ms:   RwLock<HashMap<NodeId, f64>>,
 }
@@ -41,7 +45,8 @@ impl AppState {
             active_ch:    Mutex::new(0),
             pending_reqs: Mutex::new(Vec::new()),
             gateway_mode: std::sync::atomic::AtomicBool::new(false),
-            connected:    RwLock::new(HashSet::new()),
+            connected:    RwLock::new(HashMap::new()),
+            bt_active:    std::sync::atomic::AtomicBool::new(false),
             latency_ms:   RwLock::new(HashMap::new()),
         }))
     }
@@ -79,13 +84,29 @@ impl AppState {
         if m.is_empty() { None } else { Some(m.values().sum::<f64>() / m.len() as f64) }
     }
     pub async fn set_connected(&self, id: &str, on: bool) {
+        self.set_connected_via(id, on, TransportKind::Lan).await
+    }
+    pub async fn set_connected_via(&self, id: &str, on: bool, kind: TransportKind) {
         let mut c = self.0.connected.write().await;
-        if on { c.insert(id.to_string()); } else { c.remove(id); }
+        if on { c.insert(id.to_string(), kind); } else { c.remove(id); }
         drop(c);
         if !on { self.0.latency_ms.write().await.remove(id); }
     }
-    pub async fn is_connected(&self, id: &str) -> bool { self.0.connected.read().await.contains(id) }
+    pub async fn is_connected(&self, id: &str) -> bool { self.0.connected.read().await.contains_key(id) }
     pub async fn connected_count(&self) -> usize { self.0.connected.read().await.len() }
+    pub async fn bt_connected_count(&self) -> usize {
+        self.0.connected.read().await.values()
+            .filter(|k| **k == TransportKind::Bluetooth).count()
+    }
+    pub async fn transport_of(&self, id: &str) -> Option<TransportKind> {
+        self.0.connected.read().await.get(id).copied()
+    }
+    pub fn set_bt_active(&self, on: bool) {
+        self.0.bt_active.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn bt_active(&self) -> bool {
+        self.0.bt_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub async fn update_peer_seen(&self, id: &str) {
         if let Some(p) = self.0.peers.write().await.get_mut(id) {
             p.last_seen = chrono::Utc::now();

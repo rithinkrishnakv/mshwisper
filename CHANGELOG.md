@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 — Bluetooth RFCOMM spike (Linux)
+
+- **Transport abstraction:** peer sessions are now a boxed byte stream;
+  framing/ECDH/AES-GCM/acks/outbox/file chunks are transport-agnostic.
+  TCP behaviour unchanged (two-node loopback re-verified, ✓✓).
+- **Linux RFCOMM listen + dial** via raw `AF_BLUETOOTH` sockets (no new
+  deps): `MSHWISPER_BT=1` listens on channel 22,
+  `MSHWISPER_BT_PEER=AA:BB:CC:DD:EE:FF` dials a paired device with
+  backoff redial. Same register/dedupe path as LAN — one session per
+  peer even if reachable on both.
+- **Header BT count is real** (live RFCOMM sessions, LISTENING/off
+  states), operators show β for BT peers.
+- Honest limits: discovery is manual (SDP browse next), pairing is
+  OS-owned, Windows `AF_BTH` + Termux BT not implemented, needs real
+  adapter + BlueZ (VM needs USB passthrough). No adapter = fails soft,
+  LAN unaffected. Not yet live-tested BT-to-BT (no adapter on dev box).
+
 ## 0.3.0 — neon TUI release
 
 Terminal take on the concept art: cyan/violet on near-black, tower-logo

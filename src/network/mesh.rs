@@ -44,8 +44,10 @@ use crate::core::types::{
     TransferDirection, TransferStatus, WirePacket,
 };
 use crate::crypto::{LocalKeypair, SessionCipher};
+use crate::network::bluetooth::{self, BtConfig, BtListener};
 use crate::network::discovery;
 use crate::network::session::tcp_port;
+use crate::network::transport::{box_stream, PeerStream, TransportKind};
 use crate::network::transfer::{b64_decode, send_file, FileReceiver};
 
 const MAX_FRAME: usize = 1024 * 1024; // chat + one 64KiB chunk (b64) fits easily
@@ -58,10 +60,11 @@ const OUTBOX_MAX: usize = 100;
 /// One live encrypted session with a peer.
 #[derive(Clone)]
 struct Conn {
-    hi:     mpsc::Sender<WirePacket>, // chat, acks, control
-    lo:     mpsc::Sender<WirePacket>, // file chunks
-    cipher: Arc<SessionCipher>,
-    gen:    u64,
+    hi:        mpsc::Sender<WirePacket>, // chat, acks, control
+    lo:        mpsc::Sender<WirePacket>, // file chunks
+    cipher:    Arc<SessionCipher>,
+    gen:       u64,
+    transport: TransportKind,
 }
 
 type ConnMap = Arc<RwLock<HashMap<NodeId, Conn>>>;
@@ -142,6 +145,66 @@ impl Mesh {
                   _ = sd.changed() => { if *sd.borrow() { break; } }
               }}
           }); }
+
+        // Bluetooth RFCOMM (v0.4 spike, opt-in via MSHWISPER_BT /
+        // MSHWISPER_BT_PEER). Fails soft: no adapter / non-Linux just
+        // means BT stays off, LAN mesh is unaffected. Sessions register
+        // through the same path as TCP, so dedupe/acks/outbox all apply.
+        {
+            let bt = BtConfig::from_env();
+            if bt.enabled() {
+                let ctx = Ctx { state: self.state.clone(), conns: self.conns.clone(),
+                                recv_map: self.recv_map.clone(), event_tx: self.event_tx.clone(),
+                                internal_tx: internal_tx.clone(), self_id: self_id.clone(), nickname: nickname.clone() };
+                let mut sd = self.shutdown_tx.subscribe();
+                tokio::spawn(async move {
+                    match BtListener::bind(bt.channel) {
+                        Ok(listener) => {
+                            ctx.state.set_bt_active(true);
+                            let _ = ctx.event_tx.send(NetEvent::Error(
+                                format!("Bluetooth listening on RFCOMM channel {}", bt.channel))).await;
+                            loop { tokio::select! {
+                                accepted = listener.accept() => {
+                                    if let Ok(stream) = accepted {
+                                        let ctx2 = ctx.clone();
+                                        tokio::spawn(async move {
+                                            let _ = handle_incoming_bt(stream, ctx2).await;
+                                        });
+                                    }
+                                }
+                                _ = sd.changed() => { if *sd.borrow() { break; } }
+                            }}
+                        }
+                        Err(e) => {
+                            let _ = ctx.event_tx.send(NetEvent::Error(
+                                format!("Bluetooth unavailable: {e}"))).await;
+                        }
+                    }
+                });
+                if let Some(peer) = bt.peer {
+                    let ctx = Ctx { state: self.state.clone(), conns: self.conns.clone(),
+                                    recv_map: self.recv_map.clone(), event_tx: self.event_tx.clone(),
+                                    internal_tx: internal_tx.clone(), self_id: self_id.clone(), nickname: nickname.clone() };
+                    tokio::spawn(async move {
+                        // Redial with backoff while no BT session is live.
+                        // register() drops duplicates, so if the peer
+                        // dialled us first this loop just idles.
+                        let mut fails = 0u32;
+                        loop {
+                            let bt_live = ctx.conns.read().await.values()
+                                .any(|c| c.transport == TransportKind::Bluetooth);
+                            if !bt_live {
+                                match connect_bt(peer, bt.channel, ctx.clone()).await {
+                                    Ok(()) => fails = 0,
+                                    Err(_) => fails += 1,
+                                }
+                            }
+                            tokio::time::sleep(backoff_for(fails).max(Duration::from_secs(4))).await;
+                        }
+                    });
+                }
+            }
+        }
 
         // Optional seed peer (MSHWISPER_PEER=ip:port): dial a known node
         // directly — for VPNs / routed networks where broadcast can't
@@ -471,18 +534,19 @@ struct Ctx {
 /// Register a fresh session. If one already exists for this peer the new
 /// stream is dropped — the existing session (and its cipher) stays
 /// authoritative. Returns the generation if registered.
-async fn register(ctx: &Ctx, peer_id: &str, stream: TcpStream, cipher: SessionCipher) -> Option<u64> {
+async fn register(ctx: &Ctx, peer_id: &str, stream: PeerStream, cipher: SessionCipher,
+                  transport: TransportKind) -> Option<u64> {
     let gen = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
-    let (r, w) = stream.into_split();
+    let (r, w) = tokio::io::split(stream);
     let (hi_tx, hi_rx) = mpsc::channel::<WirePacket>(256);
     let (lo_tx, lo_rx) = mpsc::channel::<WirePacket>(64);
-    let conn = Conn { hi: hi_tx, lo: lo_tx, cipher: Arc::new(cipher), gen };
+    let conn = Conn { hi: hi_tx, lo: lo_tx, cipher: Arc::new(cipher), gen, transport };
     {
         let mut conns = ctx.conns.write().await;
         if conns.contains_key(peer_id) { return None; } // duplicate — drop stream
         conns.insert(peer_id.to_string(), conn.clone());
     }
-    ctx.state.set_connected(peer_id, true).await;
+    ctx.state.set_connected_via(peer_id, true, transport).await;
     let nick = ctx.state.peers().await.get(peer_id)
         .map(|p| p.nickname.clone()).unwrap_or_else(|| peer_id.to_string());
     tokio::spawn(write_loop(w, hi_rx, lo_rx, ctx.self_id.clone()));
@@ -512,7 +576,7 @@ fn now_ms() -> u64 {
 }
 
 async fn write_loop(
-    half: tokio::net::tcp::OwnedWriteHalf,
+    half: tokio::io::WriteHalf<PeerStream>,
     mut hi: mpsc::Receiver<WirePacket>,
     mut lo: mpsc::Receiver<WirePacket>,
     self_id: String,
@@ -550,7 +614,7 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, pkt: &WirePacket) -> b
 }
 
 async fn read_loop(
-    mut half: tokio::net::tcp::OwnedReadHalf,
+    mut half: tokio::io::ReadHalf<PeerStream>,
     their_id: NodeId, their_nick: String, gen: u64, conn: Conn, ctx: Ctx,
 ) {
     loop {
@@ -689,18 +753,46 @@ async fn handle_chunk(tid: &str, index: u64, data: &[u8], is_last: bool, ctx: &C
 }
 
 async fn connect_to_peer(addr: SocketAddr, their_id: NodeId, ctx: Ctx) -> Result<()> {
-    let mut stream = time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
+    let stream = time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
     stream.set_nodelay(true)?;
+    let mut stream = box_stream(stream);
     let (ack_id, _ack_nick, cipher) = time::timeout(HANDSHAKE_TIMEOUT,
         ecdh_initiator(&mut stream, &ctx.self_id, &ctx.nickname)).await??;
     anyhow::ensure!(ack_id == their_id, "handshake answered by unexpected node");
-    register(&ctx, &their_id, stream, cipher).await;
+    register(&ctx, &their_id, stream, cipher, TransportKind::Lan).await;
+    Ok(())
+}
+
+async fn connect_bt(peer: bluetooth::BdAddr, channel: u8, ctx: Ctx) -> Result<()> {
+    let mut stream = time::timeout(CONNECT_TIMEOUT, bluetooth::dial(peer, channel)).await??;
+    let (their_id, their_nick, cipher) = time::timeout(HANDSHAKE_TIMEOUT,
+        ecdh_initiator(&mut stream, &ctx.self_id, &ctx.nickname)).await??;
+    let nick = if their_nick.is_empty() { their_id[..8.min(their_id.len())].to_string() } else { their_nick };
+    if !ctx.state.peers().await.contains_key(&their_id) {
+        // Placeholder addr: BT peers have no IP. 0.0.0.0 marks that.
+        ctx.state.add_peer(Peer::new(their_id.clone(), nick,
+            "0.0.0.0:0".parse().unwrap())).await;
+        if let Some(p) = ctx.state.peers().await.get(&their_id).cloned() {
+            let _ = ctx.event_tx.send(NetEvent::PeerJoined(p)).await;
+        }
+    }
+    register(&ctx, &their_id, stream, cipher, TransportKind::Bluetooth).await;
+    Ok(())
+}
+
+async fn handle_incoming_bt(mut stream: PeerStream, ctx: Ctx) -> Result<()> {
+    let (their_id, their_nick, cipher) = time::timeout(HANDSHAKE_TIMEOUT,
+        ecdh_responder(&mut stream, &ctx.self_id, &ctx.nickname)).await??;
+    let nick = if their_nick.is_empty() { their_id[..8.min(their_id.len())].to_string() } else { their_nick };
+    ctx.state.upsert_peer(&their_id, &nick, "0.0.0.0:0".parse().unwrap()).await;
+    register(&ctx, &their_id, stream, cipher, TransportKind::Bluetooth).await;
     Ok(())
 }
 
 async fn connect_to_seed(addr: SocketAddr, ctx: Ctx) -> Result<()> {
-    let mut stream = time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
+    let stream = time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
     stream.set_nodelay(true)?;
+    let mut stream = box_stream(stream);
     let (their_id, their_nick, cipher) = time::timeout(HANDSHAKE_TIMEOUT,
         ecdh_initiator(&mut stream, &ctx.self_id, &ctx.nickname)).await??;
     let nick = if their_nick.is_empty() { their_id[..8.min(their_id.len())].to_string() } else { their_nick };
@@ -710,23 +802,24 @@ async fn connect_to_seed(addr: SocketAddr, ctx: Ctx) -> Result<()> {
             let _ = ctx.event_tx.send(NetEvent::PeerJoined(p)).await;
         }
     }
-    register(&ctx, &their_id, stream, cipher).await;
+    register(&ctx, &their_id, stream, cipher, TransportKind::Lan).await;
     Ok(())
 }
 
-async fn handle_incoming(mut stream: TcpStream, _addr: SocketAddr, ctx: Ctx) -> Result<()> {
+async fn handle_incoming(stream: TcpStream, _addr: SocketAddr, ctx: Ctx) -> Result<()> {
     stream.set_nodelay(true)?;
+    let mut stream = box_stream(stream);
     let (their_id, their_nick, cipher) = time::timeout(HANDSHAKE_TIMEOUT,
         ecdh_responder(&mut stream, &ctx.self_id, &ctx.nickname)).await??;
     // Peer record may not exist yet if TCP beat the Hello — create a stub
     // so the UI shows them; the next Hello fills in the nickname.
     let nick = if their_nick.is_empty() { their_id[..8.min(their_id.len())].to_string() } else { their_nick };
     ctx.state.upsert_peer(&their_id, &nick, _addr).await;
-    register(&ctx, &their_id, stream, cipher).await;
+    register(&ctx, &their_id, stream, cipher, TransportKind::Lan).await;
     Ok(())
 }
 
-async fn wf(s: &mut TcpStream, d: &[u8]) -> Result<()> {
+async fn wf(s: &mut PeerStream, d: &[u8]) -> Result<()> {
     let mut frame = Vec::with_capacity(4 + d.len());
     frame.extend_from_slice(&(d.len() as u32).to_be_bytes());
     frame.extend_from_slice(d);
@@ -734,7 +827,7 @@ async fn wf(s: &mut TcpStream, d: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn rf(s: &mut TcpStream) -> Result<Vec<u8>> {
+async fn rf(s: &mut PeerStream) -> Result<Vec<u8>> {
     let mut lb = [0u8; 4];
     s.read_exact(&mut lb).await?;
     let n = u32::from_be_bytes(lb) as usize;
@@ -754,7 +847,7 @@ fn cipher_from(kp: LocalKeypair, their_pub: &[u8]) -> Result<SessionCipher> {
     Ok(SessionCipher::from_shared_secret(&shared))
 }
 
-async fn ecdh_initiator(s: &mut TcpStream, our: &str, our_nick: &str) -> Result<(NodeId, String, SessionCipher)> {
+async fn ecdh_initiator(s: &mut PeerStream, our: &str, our_nick: &str) -> Result<(NodeId, String, SessionCipher)> {
     let kp = LocalKeypair::generate();
     wf(s, &serde_json::to_vec(&WirePacket::KeyExchange {
         node_id: our.into(), public_key: kp.public_bytes().to_vec(), nickname: our_nick.into(),
@@ -768,7 +861,7 @@ async fn ecdh_initiator(s: &mut TcpStream, our: &str, our_nick: &str) -> Result<
     Ok((ack_id, ack_nick, cipher_from(kp, &their_pub)?))
 }
 
-async fn ecdh_responder(s: &mut TcpStream, our: &str, our_nick: &str) -> Result<(NodeId, String, SessionCipher)> {
+async fn ecdh_responder(s: &mut PeerStream, our: &str, our_nick: &str) -> Result<(NodeId, String, SessionCipher)> {
     let kex: WirePacket = serde_json::from_slice(&rf(s).await?)?;
     let (their_id, their_nick, their_pub) = match kex {
         WirePacket::KeyExchange { node_id, public_key, nickname } => (node_id, nickname, public_key),

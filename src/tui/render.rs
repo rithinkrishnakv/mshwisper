@@ -1,8 +1,9 @@
 //! Neon TUI (v0.3) — terminal take on the concept art: cyan/violet on
 //! near-black, tower logo header with WiFi/BT/encryption/clock blocks,
 //! channels + operators + mesh stats left, chat center, commands +
-//! transfers right. Every number is real: BT peers read 0 (transport
-//! not implemented yet), latency is measured ping RTT or "—", quality
+//! transfers right. Every number is real: BT peers count live RFCOMM
+//! sessions (0 unless MSHWISPER_BT opt-in), latency is measured ping
+//! RTT or "—", quality
 //! is connected/seen peers, uptime/clock are live.
 
 use ratatui::{
@@ -27,8 +28,12 @@ pub struct RenderSnapshot {
     pub channel_kinds:   Vec<ChannelKind>,
     pub active_idx:      usize,
     pub messages:        Vec<Message>,
-    /// (nickname, has-live-session) — sorted by nickname
-    pub peers:           Vec<(String, bool)>,
+    /// (nickname, has-live-session, transport) — sorted by nickname
+    pub peers:           Vec<(String, bool, Option<crate::network::transport::TransportKind>)>,
+    /// Live Bluetooth RFCOMM sessions right now.
+    pub bt_peers:        usize,
+    /// BT listener actually bound (opt-in + adapter present).
+    pub bt_active:       bool,
     pub transfers:       Vec<FileTransfer>,
     pub is_gateway:      bool,
     pub self_nick:       String,
@@ -87,7 +92,7 @@ impl Renderer {
     }
 
     fn connected(&self, snap: &RenderSnapshot) -> usize {
-        snap.peers.iter().filter(|(_, c)| *c).count()
+        snap.peers.iter().filter(|(_, c, _)| *c).count()
     }
     fn status(&self, snap: &RenderSnapshot) -> (String, Color) {
         let (c, seen) = (self.connected(snap), snap.peers.len());
@@ -127,12 +132,19 @@ impl Renderer {
             Line::from(Span::styled(status.split('·').next().unwrap_or("").trim().to_string(),
                 Style::default().fg(status_color))),
         ];
-        // Bluetooth transport is not implemented yet — honest zero.
+        // Real BT count: live RFCOMM sessions. Third line is honest
+        // state — listening, or off (opt-in env, Linux spike).
+        let bt_status = if snap.bt_peers > 0 { "● ONLINE" }
+                        else if snap.bt_active { "○ LISTENING" }
+                        else { "off" };
         let bt = vec![
             Line::from(vec![Span::styled("β ", Style::default().fg(VIOLET).add_modifier(Modifier::BOLD)),
                             Span::styled("BT Mesh", Style::default().fg(VIOLET).add_modifier(Modifier::BOLD))]),
-            Line::from(Span::styled("0 peers", Style::default().fg(DIM))),
-            Line::from(Span::styled("planned", Style::default().fg(FAINT).add_modifier(Modifier::ITALIC))),
+            Line::from(Span::styled(
+                format!("{} peer{}", snap.bt_peers, if snap.bt_peers == 1 { "" } else { "s" }),
+                Style::default().fg(DIM))),
+            Line::from(Span::styled(bt_status, Style::default().fg(
+                if snap.bt_peers > 0 { GREEN } else { FAINT }))),
         ];
         let enc = vec![
             Line::from(vec![Span::styled("✓ ", Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
@@ -298,11 +310,11 @@ impl Renderer {
             Line::from(vec![Span::styled(" ◎ CHANNELS ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
                             Span::styled("((•)) ", Style::default().fg(CYAN_DIM))]), BORDER)), parts[0]);
 
-        // Operators with transport icons (WiFi only until BT ships)
+        // Operators with transport icons (≋ WiFi, β Bluetooth)
         let total_ops = snap.peers.len() + 1;
         let mut ops: Vec<Line<'static>> = vec![op_line(&format!("{} (you)", snap.self_nick), true, true, inner_w)];
-        for (nick, connected) in &snap.peers {
-            ops.push(op_line(nick, *connected, false, inner_w));
+        for (nick, connected, transport) in &snap.peers {
+            ops.push(op_line_t(nick, *connected, *transport, false, inner_w));
         }
         ops.push(Line::from(""));
         ops.push(Line::from(Span::styled(
@@ -632,7 +644,7 @@ impl Renderer {
             row("/quit", "Graceful exit (wipes session data)"),
             Line::from(""),
             Line::from(Span::styled("  TICKS  · queued   ✓ sent   ✓✓ peer-acked", h)),
-            Line::from(Span::styled("  Bluetooth transport: planned — BT count stays 0 until it ships.", dm)),
+            Line::from(Span::styled("  Bluetooth (Linux spike): MSHWISPER_BT=1 listen, MSHWISPER_BT_PEER=AA:BB:.. dial.", dm)),
             Line::from(""),
             Line::from(vec![
                 Span::styled("  Ctrl+X  ", Style::default().fg(Color::Rgb(255, 80, 80)).add_modifier(Modifier::BOLD)),
@@ -648,16 +660,31 @@ impl Renderer {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn op_line(nick: &str, connected: bool, is_self: bool, inner_w: usize) -> Line<'static> {
+    op_line_t(nick, connected, None, is_self, inner_w)
+}
+
+fn op_line_t(nick: &str, connected: bool,
+             kind: Option<crate::network::transport::TransportKind>,
+             is_self: bool, inner_w: usize) -> Line<'static> {
     let (dot, color) = if connected { ("●", GREEN) } else { ("◐", YELLOW) };
+    let _ = color;
     let label = format!(" {dot}  {nick}");
-    let transport = if connected { "≋ " } else { "◐ " };
+    let transport = match (connected, kind) {
+        (true, Some(k)) => format!("{} ", k.glyph()),
+        (true, None) => "≋ ".to_string(),
+        _ => "◐ ".to_string(),
+    };
     let pad = inner_w.saturating_sub(label.chars().count() + 2);
     Line::from(vec![
         Span::styled(label, Style::default()
             .fg(if is_self { INK } else { DIM })
             .add_modifier(if is_self { Modifier::BOLD } else { Modifier::empty() })),
         Span::raw(" ".repeat(pad)),
-        Span::styled(transport, Style::default().fg(if connected { CYAN } else { YELLOW })),
+        Span::styled(transport, Style::default().fg(match kind {
+            Some(crate::network::transport::TransportKind::Bluetooth) => VIOLET,
+            _ if connected => CYAN,
+            _ => YELLOW,
+        })),
     ])
 }
 

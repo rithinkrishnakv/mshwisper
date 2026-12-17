@@ -367,9 +367,12 @@ impl App {
         let messages        = self.state.active_messages_tail(300).await;
         let peers           = {
             let p = self.state.peers().await;
-            let mut v: Vec<(String, bool)> = Vec::with_capacity(p.len());
+            let mut v: Vec<(String, bool, Option<crate::network::transport::TransportKind>)> =
+                Vec::with_capacity(p.len());
             for peer in p.values() {
-                v.push((peer.nickname.clone(), self.state.is_connected(&peer.id).await));
+                v.push((peer.nickname.clone(),
+                        self.state.is_connected(&peer.id).await,
+                        self.state.transport_of(&peer.id).await));
             }
             v.sort_by_key(|a| a.0.to_lowercase());
             v
@@ -381,9 +384,11 @@ impl App {
         let pending_reqs    = self.state.pending_requests().await;
         let avg_latency_ms  = self.state.avg_latency_ms().await;
         let uptime_secs     = self.started_at.elapsed().as_secs();
+        let bt_peers        = self.state.bt_connected_count().await;
+        let bt_active       = self.state.bt_active();
         RenderSnapshot { channel_names, channel_unreads, channel_counts, channel_kinds, active_idx,
                          messages, peers, transfers, is_gateway, self_nick, self_id, pending_reqs,
-                         avg_latency_ms, uptime_secs }
+                         avg_latency_ms, uptime_secs, bt_peers, bt_active }
     }
 
     async fn graceful_shutdown(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
